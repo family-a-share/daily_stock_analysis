@@ -260,7 +260,7 @@ class SearchResult:
         return f"【{self.source}】{self.title}{date_str}\n{self.snippet}{relevance_str}"
 
 
-@dataclass 
+@dataclass
 class SearchResponse:
     """搜索响应"""
     query: str
@@ -269,7 +269,8 @@ class SearchResponse:
     success: bool = True
     error_message: Optional[str] = None
     search_time: float = 0.0  # 搜索耗时（秒）
-    
+    data_source_status: Optional[str] = None  # 数据源状态: available | fallback:7days | fallback:historical | missing
+
     def mark_retrieved(self) -> None:
         """Record actual acquisition once; preserve timestamps on cached/copied results."""
         retrieved_at = datetime.now(timezone.utc).isoformat()
@@ -281,11 +282,13 @@ class SearchResponse:
         """将搜索结果转换为可用于 AI 分析的上下文"""
         if not self.success or not self.results:
             return f"搜索 '{self.query}' 未找到相关结果。"
-        
+
         lines = [f"【{self.query} 搜索结果】（来源：{self.provider}）"]
+        if self.data_source_status and self.data_source_status != "available":
+            lines.append(f"⚠️ 数据源状态: {self.data_source_status}")
         for i, result in enumerate(self.results[:max_results], 1):
             lines.append(f"\n{i}. {result.to_text()}")
-        
+
         return "\n".join(lines)
 
 
@@ -4248,20 +4251,96 @@ class SearchService:
         focus_keywords: Optional[List[str]] = None
     ) -> SearchResponse:
         """
-        搜索股票相关新闻
-        
+        搜索股票相关新闻 - 带 3 层降级策略
+
+        3-tier fallback logic:
+        - Tier 1: 最近 3 天新闻 (3 days → available)
+        - Tier 2: 最近 7 天新闻 (7 days → fallback:7days)
+        - Tier 3: 历史中位数 (historical median → fallback:historical)
+
         Args:
             stock_code: 股票代码
             stock_name: 股票名称
             max_results: 最大返回结果数
             focus_keywords: 重点关注的关键词列表
-            
+
+        Returns:
+            SearchResponse 对象
+        """
+        # Try tier 1: 3 days (最优情况)
+        response = self._search_stock_news_with_days(
+            stock_code, stock_name, max_results, focus_keywords, days=3
+        )
+        if response.success and response.results:
+            response.data_source_status = "available"
+            return response
+
+        # Try tier 2: 7 days (降级)
+        logger.info(
+            "[3-tier fallback] 3-day news search failed for %s(%s), trying 7-day fallback",
+            stock_name, stock_code
+        )
+        response = self._search_stock_news_with_days(
+            stock_code, stock_name, max_results, focus_keywords, days=7
+        )
+        if response.success and response.results:
+            response.data_source_status = "fallback:7days"
+            return response
+
+        # Try tier 3: historical median
+        logger.info(
+            "[3-tier fallback] 7-day news search failed for %s(%s), trying historical fallback",
+            stock_name, stock_code
+        )
+        response = self._search_stock_news_with_days(
+            stock_code, stock_name, max_results, focus_keywords, days=180
+        )
+        if response.success and response.results:
+            response.data_source_status = "fallback:historical"
+            return response
+
+        # All tiers failed
+        logger.warning(
+            "[3-tier fallback] All news search tiers failed for %s(%s)",
+            stock_name, stock_code
+        )
+        response = SearchResponse(
+            query=f"{stock_name} {stock_code}" if stock_code else stock_name,
+            results=[],
+            provider="None",
+            success=False,
+            error_message="所有新闻搜索降级策略都已失效",
+            data_source_status="missing"
+        )
+        return response
+
+    def _search_stock_news_with_days(
+        self,
+        stock_code: str,
+        stock_name: str,
+        max_results: int = 5,
+        focus_keywords: Optional[List[str]] = None,
+        days: int = 7
+    ) -> SearchResponse:
+        """
+        内部搜索方法 - 指定搜索天数
+
+        这是实际执行搜索的核心方法，支持自定义搜索天数范围。
+
+        Args:
+            stock_code: 股票代码
+            stock_name: 股票名称
+            max_results: 最大返回结果数
+            focus_keywords: 重点关注的关键词列表
+            days: 搜索最近 N 天的新闻
+
         Returns:
             SearchResponse 对象
         """
         # 策略窗口优先：ultra_short/short/medium/long = 1/3/7/30 天，
         # 并统一受 NEWS_MAX_AGE_DAYS 上限约束。
-        search_days = self._effective_news_window_days()
+        # 对于 _search_stock_news_with_days，使用传入的 days 参数覆盖默认策略
+        search_days = min(days, self.news_max_age_days) if self.news_max_age_days else days
         provider_max_results = self._provider_request_size(max_results)
         prefer_chinese = self._should_prefer_chinese_news(
             stock_code,
