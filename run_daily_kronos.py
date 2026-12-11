@@ -10,15 +10,24 @@
     # 运行指定日期的预测
     python run_daily_kronos.py --date 2026-12-01
 
-    # 仅测试（不保存数据库）
+    # 仅测试（完整推理，不写 kronos_predictions）
     python run_daily_kronos.py --dry-run
+
+增量规则：每只股票的 stock_daily 最新交易日不比 kronos_predictions 中
+同模型最新 origin_date 新时跳过；全部跳过时 exit 0。
+
+行情拉取：推理前先从行情数据源拉取目标股票最近 30 个交易日的已收盘日线，
+UPSERT 写入 stock_daily（--skip-fetch 跳过）；某只股票拉取失败时仍用库里已有 K 线推理。
+
+退出码: 0 成功或全部跳过 / 1 推理或写库失败 / 2 有股票 K 线不足 --lookback（不推理、不写库）
+        / 3 推理正常但有股票行情拉取失败
 """
 
 import sys
 import os
 import argparse
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 
 # 添加项目根目录到路径
@@ -47,6 +56,49 @@ TARGET_STOCKS = [
     ("002340", "格林美"),
     ("600703", "三安光电"),
 ]
+
+
+def refresh_daily_bars(db_path: Path, prediction_date: date) -> list:
+    """推理前从行情数据源拉取目标股票最近 30 个交易日的日线，UPSERT 写入 stock_daily。
+
+    只写已收盘的 K 线：北京时间 15:30 之前不写当天的 K 线，也不写 prediction_date 之后的。
+    返回拉取失败的股票代码；失败不阻止推理，推理继续使用库里已有的 K 线。
+    """
+    from zoneinfo import ZoneInfo
+
+    import pandas as pd
+
+    from data_provider import DataFetcherManager
+    from src.storage import DatabaseManager
+
+    now_cn = datetime.now(ZoneInfo("Asia/Shanghai"))
+    last_closed = now_cn.date() if now_cn.time() >= dtime(15, 30) else now_cn.date() - timedelta(days=1)
+    cutoff = min(prediction_date, last_closed)
+    logger.info(f"Refreshing stock_daily (closed bars up to {cutoff})...")
+
+    db = DatabaseManager(db_url=f"sqlite:///{db_path.resolve()}")
+    manager = DataFetcherManager()
+    failed = []
+    for code, name in TARGET_STOCKS:
+        try:
+            df, source = manager.get_daily_data(code, end_date=cutoff.strftime("%Y-%m-%d"), days=30)
+            if df is None or df.empty:
+                raise ValueError("data source returned no rows")
+            raw = df["date"] if "date" in df.columns else pd.Series(df.index, index=df.index)
+            bar_dates = pd.to_datetime(raw, errors="coerce")
+            if isinstance(bar_dates.dtype, pd.DatetimeTZDtype):
+                bar_dates = bar_dates.dt.tz_localize(None)
+            keep = bar_dates.notna() & (bar_dates.dt.date <= cutoff)
+            df = df.loc[keep].copy()
+            if df.empty:
+                raise ValueError(f"no closed bars on or before {cutoff}")
+            added = db.save_daily_data(df, code, source)
+            latest = bar_dates[keep].max().date()
+            logger.info(f"Refreshed {name}({code}) from {source}: latest bar {latest}, {added} new rows")
+        except Exception as e:
+            logger.error(f"Market data refresh failed for {name}({code}): {e}")
+            failed.append(code)
+    return failed
 
 
 def main():
@@ -87,6 +139,11 @@ def main():
         help="Kronos采样次数"
     )
     parser.add_argument(
+        "--skip-fetch",
+        action="store_true",
+        help="跳过推理前的行情拉取（只用库里已有的 K 线）"
+    )
+    parser.add_argument(
         "--device",
         type=str,
         default="cpu",
@@ -111,6 +168,7 @@ def main():
     logger.info(f"Horizon: {args.horizon} bars")
     logger.info(f"Device: {args.device}")
     logger.info(f"Dry Run: {args.dry_run}")
+    logger.info(f"Fetch market data: {not args.skip_fetch}")
     logger.info(f"{'='*70}\n")
 
     # 连接数据库
@@ -118,6 +176,8 @@ def main():
     if not db_path.exists():
         logger.error(f"❌ Database not found: {db_path}")
         return 1
+
+    fetch_failed = [] if args.skip_fetch else refresh_daily_bars(db_path, prediction_date)
 
     db_url = f"sqlite:///{db_path}"
     engine = create_engine(db_url, echo=False)
@@ -158,14 +218,16 @@ def main():
 
         # 运行预测
         if args.dry_run:
-            logger.info("⚠️  DRY RUN MODE - Results will NOT be saved\n")
+            logger.info("DRY RUN: full inference, kronos_predictions will NOT be written\n")
 
-        results = runner.run_daily_predictions(
+        summary = runner.run_daily_predictions(
             db_connection=connection,
-            db_session=session if not args.dry_run else None,
+            db_session=None if args.dry_run else session,
             stock_codes=TARGET_STOCKS,
-            prediction_date=prediction_date
+            prediction_date=prediction_date,
+            dry_run=args.dry_run,
         )
+        results = summary["results"]
 
         # 检查最终资源状态
         if not limiter.check_resources():
@@ -192,8 +254,34 @@ def main():
             logger.info(f"  Close Range: {result['pred_close_min']:.2f} - {result['pred_close_max']:.2f}")
             logger.info(f"  Execution: {result['execution_time_seconds']:.2f}s")
 
+        logger.info(
+            f"\nPredicted: {len(results)}, skipped (no new bar): {len(summary['skipped'])}, "
+            f"insufficient history: {len(summary['insufficient'])}, failed: {len(summary['failed'])}"
+        )
+
+        if summary["insufficient"]:
+            logger.error(
+                f"Fewer than {args.lookback} bars for: {', '.join(summary['insufficient'])}; nothing written"
+            )
+            return 2
+
+        if summary["failed"]:
+            logger.error(f"Failed stocks: {', '.join(summary['failed'])}")
+            return 1
+
+        if fetch_failed:
+            logger.error(
+                f"Market data refresh failed for: {', '.join(fetch_failed)}; "
+                f"those stocks used existing stock_daily bars"
+            )
+            return 3
+
+        if not results:
+            logger.info("No new trading-day data for any stock; nothing to do")
+            return 0
+
         if not args.dry_run:
-            logger.info(f"\n✅ All predictions saved to database: {db_path}")
+            logger.info(f"All predictions saved to database: {db_path}")
 
         return 0
 
